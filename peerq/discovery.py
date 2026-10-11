@@ -218,6 +218,7 @@ class PeerDiscovery:
                         message.nonce,
                         now_wall,
                         self.security.replay_window_seconds,
+                        timestamp=message.timestamp,
                     ):
                         continue
                     data = message.payload
@@ -274,10 +275,14 @@ class PeerDiscovery:
                 last_seen=now,
             )
 
-            is_new = remote_id not in self._peers
+            previous = self._peers.get(remote_id)
+            address_changed = previous is None or (previous.host, previous.port) != (
+                peer.host,
+                peer.port,
+            )
             self._peers[remote_id] = peer
 
-            if is_new and self.on_peer_discovered is not None:
+            if address_changed and self.on_peer_discovered is not None:
                 self.on_peer_discovered(peer)
 
     async def _ttl_loop(self) -> None:

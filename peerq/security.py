@@ -23,7 +23,7 @@ class MessageDecodeError(SecurityError):
     """Raised when a wire message is malformed or exceeds a configured limit."""
 
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 MAX_FRAME_SIZE = 256 * 1024
 MAX_DISCOVERY_DATAGRAM = 4 * 1024
 MAX_TASK_PAYLOAD = 64 * 1024
@@ -86,8 +86,9 @@ class SecurityConfig:
             "max_string_length",
         )
         for field_name in positive_ints:
-            if getattr(self, field_name) <= 0:
-                raise ValueError(f"{field_name} must be positive")
+            value = getattr(self, field_name)
+            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                raise ValueError(f"{field_name} must be a positive integer")
 
         positive_floats = (
             "replay_window_seconds",
@@ -114,7 +115,7 @@ def canonical_json_bytes(value: Any) -> bytes:
             ensure_ascii=False,
             allow_nan=False,
         ).encode("utf-8")
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise MessageDecodeError(f"value is not safely JSON serializable: {exc}") from exc
 
 
@@ -141,7 +142,11 @@ def validate_json_tree(
             raise MessageDecodeError("JSON nesting exceeds the configured limit")
 
         if isinstance(current, str):
-            if len(current.encode("utf-8")) > max_string_length:
+            try:
+                encoded = current.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise MessageDecodeError("JSON string contains invalid Unicode") from exc
+            if len(encoded) > max_string_length:
                 raise MessageDecodeError("JSON string exceeds the configured limit")
         elif isinstance(current, (int, float)):
             if isinstance(current, float) and not isfinite(current):
@@ -170,23 +175,32 @@ class ReplayCache:
         self.max_entries = max_entries
         self._entries: OrderedDict[tuple[str, str], float] = OrderedDict()
 
-    def check_and_remember(self, sender_id: str, nonce: str, now: float, window: float) -> bool:
+    def check_and_remember(
+        self,
+        sender_id: str,
+        nonce: str,
+        now: float,
+        window: float,
+        *,
+        timestamp: float | None = None,
+    ) -> bool:
         """Return False for a replay and remember a fresh nonce otherwise."""
 
-        cutoff = now - window
-        while self._entries:
-            _, timestamp = next(iter(self._entries.items()))
-            if timestamp >= cutoff:
-                break
-            self._entries.popitem(last=False)
+        # Future-dated envelopes remain valid beyond receipt time + window.
+        # Expiries can arrive out of order, so inspect every bounded entry.
+        expired = [key for key, expiry in self._entries.items() if expiry < now]
+        for key in expired:
+            del self._entries[key]
 
         key = (sender_id, nonce)
         if key in self._entries:
             return False
 
-        self._entries[key] = now
-        while len(self._entries) > self.max_entries:
-            self._entries.popitem(last=False)
+        # Evicting a still-live nonce would let an attacker replay it by
+        # filling this cache first. Saturation must reject fresh traffic.
+        if len(self._entries) >= self.max_entries:
+            return False
+        self._entries[key] = max(now, timestamp if timestamp is not None else now) + window
         return True
 
     def __len__(self) -> int:

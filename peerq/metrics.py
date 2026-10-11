@@ -37,6 +37,8 @@ class LogLinearHistogram:
     ) -> None:
         if sub_bucket_bits < 1 or sub_bucket_bits > 16:
             raise ValueError(f"sub_bucket_bits must be between 1 and 16, got {sub_bucket_bits}")
+        if not math.isfinite(max_value) or max_value <= 0:
+            raise ValueError("max_value must be finite and positive")
 
         self.sub_bucket_bits = sub_bucket_bits
         self.sub_bucket_count = 1 << sub_bucket_bits
@@ -111,8 +113,10 @@ class LogLinearHistogram:
 
     def record(self, value: float) -> None:
         """Record a single non-negative measurement."""
-        if value < 0:
-            raise ValueError(f"Histogram values must be non-negative, got {value}")
+        if not math.isfinite(value) or not 0 <= value <= self.max_value:
+            raise ValueError(
+                f"Histogram value must be finite, non-negative, and at most {self.max_value}"
+            )
 
         idx = self._value_to_index(value)
         self._counts[idx] += 1

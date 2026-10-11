@@ -3,6 +3,11 @@
 ## Status
 Accepted
 
+Clarified by the [October 11, 2026 audit](../runtime-audit-2026-10-11.md):
+delivery requires a surviving or recoverable copy and eventual progress.
+Fencing produces a converged winner, not exclusive local acceptance across
+partitions. Earlier unconditional wording below is historical rationale.
+
 ## Context
 Distributed queues frequently advertise "exactly-once delivery". In distributed systems theory (formalized by the Two Generals Problem and the FLP Impossibility Theorem), guaranteed exactly-once delivery across unreliable networks without shared transactional side effects is impossible.
 

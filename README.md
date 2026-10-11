@@ -6,6 +6,16 @@
 
 ---
 
+## Runtime audit and upgrade notice
+
+The [October 11, 2026 audit](docs/runtime-audit-2026-10-11.md) fixes signed
+replication, fencing, restart recovery, admission, and network handling.
+It changes the wire protocol to **version 3**: leases use Unix wall time,
+not a machine's monotonic clock origin. Stop and upgrade every peer together;
+keep the original WAL and identity backups. You must synchronize host clocks.
+Partitioned peers can execute and locally accept competing attempts. They
+converge after communication resumes; this is not global single execution.
+
 ## Task Lifecycle & Failure Recovery
 
 ```
@@ -24,7 +34,7 @@ Peer A (Submitter/Worker)         Peer B (Peer/Reclaimer)
       x (Heartbeats cease)                  │
       x                                     ▼
       x                               [φ-Accrual suspends A]
-      x                               (φ >= 8.0, lease expired)
+      x                               (lease expired; elect reclaimer)
       x                                     │
       x                                     ├─────── reclaim("t1", epoch=2)
       x                                     │        (state=CLAIMED, epoch=2)
@@ -47,8 +57,8 @@ Peer A (Submitter/Worker)         Peer B (Peer/Reclaimer)
 
 | Failure Mode | What is Guaranteed | What is NOT Guaranteed |
 | :--- | :--- | :--- |
-| **Worker Crash mid-task** | Lease expires; task is automatically reclaimed by surviving peers with an incremented fencing token. No task is dropped. | Exactly-once execution is not guaranteed; partial work performed before the crash cannot be rolled back by the mesh. |
-| **Full-Cluster Crash** | Clean deterministic restart and state recovery when Write-Ahead Log (`peerq.wal`) is enabled. | In pure in-memory mode (`wal=None`), tasks are lost if all nodes crash simultaneously. |
+| **Worker Crash mid-task** | A surviving peer with the task can reclaim its expired lease with an incremented fencing token. | An admission that was neither replicated nor durably persisted can be lost. External side effects cannot be rolled back. |
+| **Full-Cluster Crash** | Valid WAL records can be recovered with the original identities and trust configuration. | Buffered writes do not guarantee survival of OS/storage failure. In-memory state is lost. |
 | **Symmetric Partition** | Both partitions continue processing local workloads independently. On heal, CRDT join-semilattice merges states deterministically. | Partitions cannot observe each other's state in real time. Concurrent claims resolve to the higher fencing token upon healing. |
 | **Asymmetric Partition (A hears B, B does not hear A)** | Asymmetric failure detection adapts via one-way φ-accrual suspicion; gossip propagates along directed reachable paths ($A \to C \to B$). | Direct point-to-point acknowledgment from the blind node is delayed until multi-hop gossip propagates. |
 
@@ -56,7 +66,10 @@ Peer A (Submitter/Worker)         Peer B (Peer/Reclaimer)
 
 ## Benchmarks & Reproduction
 
-All benchmark numbers are measured directly from committed reproducible scripts. Raw outputs, hardware specifications, and execution timestamps are committed under [`bench/results/`](bench/results/).
+The following numbers are historical outputs, not measurements of the current
+authenticated runtime. Raw outputs remain unchanged under
+[`bench/results/`](bench/results/). Earlier mesh benchmarks lacked shared
+trust configuration. Re-run the corrected scripts for current measurements.
 
 ### Environment
 - **Platform**: Darwin 25.5.0 (macOS, arm64)
@@ -69,7 +82,7 @@ All benchmark numbers are measured directly from committed reproducible scripts.
 | Metric | Measured Value | Methodology & Script | Raw Output Reference |
 | :--- | :--- | :--- | :--- |
 | **Throughput** | **6,933.91 tasks/sec** | 5,000 tasks across 3 peers, in-memory transport | [`bench/results/throughput_raw.txt`](bench/results/throughput_raw.txt) |
-| **Average Latency** | **144.22 µs** | End-to-end task turnaround time | [`bench/results/throughput_raw.txt`](bench/results/throughput_raw.txt) |
+| **Amortized time per task** | **144.22 µs** | Elapsed batch time divided by task count; not mean task latency | [`bench/results/throughput_raw.txt`](bench/results/throughput_raw.txt) |
 | **Median Latency (p50)** | **147.5 µs** | High-resolution HDR histogram (3,000 tasks) | [`bench/results/latency_raw.txt`](bench/results/latency_raw.txt) |
 | **Tail Latency (p95)** | **178.5 µs** | 95th percentile turnaround time | [`bench/results/latency_raw.txt`](bench/results/latency_raw.txt) |
 | **Tail Latency (p99)** | **333.0 µs** | 99th percentile turnaround time | [`bench/results/latency_raw.txt`](bench/results/latency_raw.txt) |
@@ -83,7 +96,7 @@ All benchmark numbers are measured directly from committed reproducible scripts.
 | **Ed25519 Keygen** | **6,712.5 keys/sec** | 5,000 cryptographic keypair generations | [`bench/results/crypto_throughput_raw.txt`](bench/results/crypto_throughput_raw.txt) |
 | **Task Signing** | **5,979.6 signs/sec** | 10,000 Ed25519 task digital signatures | [`bench/results/crypto_throughput_raw.txt`](bench/results/crypto_throughput_raw.txt) |
 | **Signature Verification** | **2,951.0 verifications/sec** | 10,000 Ed25519 authentications via PeerKeyRing | [`bench/results/crypto_throughput_raw.txt`](bench/results/crypto_throughput_raw.txt) |
-| **Byzantine Rejection** | **10.44M rejections/sec** (100% caught) | Tampered payload detection before state merge | [`bench/results/crypto_throughput_raw.txt`](bench/results/crypto_throughput_raw.txt) |
+| **Missing-signer rejection (legacy)** | **10.44M rejections/sec** | Missing signer ID caused early rejection; this did not measure cryptographic tamper verification | [`bench/results/crypto_throughput_raw.txt`](bench/results/crypto_throughput_raw.txt) |
 | **Gossip Convergence (3 peers)** | **1.50 s** (3 rounds, 3.05 ms wall) | 30 distributed tasks across 3-node mesh | [`bench/results/convergence_raw.txt`](bench/results/convergence_raw.txt) |
 | **Gossip Convergence (10 peers)** | **4.00 s** (8 rounds, 106.28 ms wall) | 100 distributed tasks across 10-node mesh | [`bench/results/convergence_raw.txt`](bench/results/convergence_raw.txt) |
 
@@ -296,7 +309,8 @@ peerq node --id dev-node --port 9001 --insecure-dev
 
 ## Verification & Quality Gates
 
-The test suite runs in under 8 seconds and enforces strict type, architecture, and invariant checks:
+The test suite checks types, architecture, replica-local invariants, and
+convergence after partitions heal. Runtime varies by machine and coverage mode:
 
 ```bash
 # Quality Gates
@@ -317,7 +331,7 @@ pytest tests/sim/ --durations=10
 
 PeerQ includes a lightweight, real-time single-page web UI built directly into the node runtime:
 - Live cluster topology & node health status (green/amber peer status pills)
-- Task state breakdown (Submitted, Claimed, Running, Completed, Failed, Timed Out)
+- Task state breakdown (Pending, Claimed, Running, Completed, Failed)
 - Real-time active task leases with fence epoch and remaining lease TTL
 - Vector clock logical sequence counters and peer credit flow meters
 - Embedded Prometheus counters and p50/p99 execution latency summaries
@@ -336,8 +350,8 @@ unknown beacons are rejected by default.
 docker compose up --build
 
 # The status listener is loopback-only inside each container by default. Secure
-# discovery also rejects unknown beacons until the operator provisions each
-# node's Ed25519 private key and the matching --peer-keys entries. This keeps
+# WAL startup requires each node's stable Ed25519 private key, and discovery
+# rejects unknown beacons without matching --peer-keys entries. This keeps
 # the example fail-closed; see docs/SECURITY.md for the provisioning contract.
 
 # Query node-2 dashboard from inside its container

@@ -129,6 +129,7 @@ def run_crypto_benchmarks() -> None:
             lease_expiry=r.lease_expiry,
             vector_clock=r.vector_clock,
             signature=r.signature,
+            signer_id=r.signer_id,
             updated_by=r.updated_by,
         )
         for r in signed_records

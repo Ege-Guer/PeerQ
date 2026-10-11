@@ -76,12 +76,12 @@ class BackpressurePriorityQueue(Generic[T]):
 
     async def _async_notify(self) -> None:
         async with self._cond:
-            self._cond.notify()
+            self._cond.notify_all()
 
     def _notify_condition(self) -> None:
         """Signal waiting consumers via asyncio.Condition."""
         if self._cond.locked():
-            self._cond.notify()
+            self._cond.notify_all()
         else:
             try:
                 loop = asyncio.get_running_loop()
@@ -112,7 +112,7 @@ class BackpressurePriorityQueue(Generic[T]):
             entry = _PrioritizedItem(priority_neg=-priority, seq=self._seq, item=item)
             self._seq += 1
             heapq.heappush(self._heap, entry)
-            self._cond.notify()
+            self._cond.notify_all()
 
     def get_nowait(self) -> tuple[int, T]:
         """Dequeue highest priority item immediately or raise QueueEmpty."""
@@ -130,7 +130,7 @@ class BackpressurePriorityQueue(Generic[T]):
                 await self._cond.wait()
 
             entry = heapq.heappop(self._heap)
-            self._cond.notify()
+            self._cond.notify_all()
             return -entry.priority_neg, entry.item
 
     def peek(self) -> tuple[int, T] | None:
@@ -151,6 +151,8 @@ class CreditFlowController:
     """
 
     def __init__(self, initial_credits: int = 10) -> None:
+        if initial_credits < 0:
+            raise ValueError("initial_credits must not be negative")
         self.default_initial_credits = initial_credits
         self._credits: dict[str, int] = {}
         self._waiters: dict[str, list[asyncio.Future[None]]] = {}
@@ -158,6 +160,8 @@ class CreditFlowController:
     def init_peer(self, peer_id: str, credits: int | None = None) -> None:
         """Initialize or reset credit balance for a peer."""
         amount = credits if credits is not None else self.default_initial_credits
+        if amount < 0:
+            raise ValueError("credits must not be negative")
         self._credits[peer_id] = amount
         if peer_id not in self._waiters:
             self._waiters[peer_id] = []
@@ -168,6 +172,8 @@ class CreditFlowController:
 
     def try_acquire(self, peer_id: str, amount: int = 1) -> bool:
         """Non-blocking credit acquisition. Returns True if acquired, False otherwise."""
+        if amount <= 0:
+            raise ValueError("credit acquisition must be positive")
         current = self._credits.get(peer_id, self.default_initial_credits)
         if current >= amount:
             self._credits[peer_id] = current - amount
@@ -176,6 +182,8 @@ class CreditFlowController:
 
     async def acquire(self, peer_id: str, amount: int = 1) -> None:
         """Acquire credits, asynchronously waiting if window is exhausted."""
+        if amount <= 0:
+            raise ValueError("credit acquisition must be positive")
         if peer_id not in self._credits:
             self._credits[peer_id] = self.default_initial_credits
 

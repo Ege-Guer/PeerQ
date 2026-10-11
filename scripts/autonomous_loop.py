@@ -2,9 +2,9 @@
 Autonomous Improvement & Verification Loop for PeerQ.
 
 Executes continuous cycles of:
-1. Chaos Fuzzing: Fuzzes simulation seeds and asserts all 5 invariants.
-2. Performance Regression Verification: Runs throughput & latency benchmarks.
-3. Code Quality Gates: Verifies ruff, mypy --strict, and test coverage.
+1. Chaos Fuzzing: Checks replica-local safety and post-partition convergence.
+2. Code Quality Gates: Verifies ruff, mypy --strict, and test coverage.
+Benchmark smoke tests are not performance-regression thresholds.
 """
 
 from __future__ import annotations
@@ -25,13 +25,18 @@ if str(_PROJECT_ROOT) not in sys.path:
 from tests.sim.engine import SimCluster  # noqa: E402
 
 
-async def run_fuzz_cycle(seed_count: int = 25) -> bool:
+async def run_fuzz_cycle(seed_count: int = 25, seed: int = 42) -> bool:
+    if seed_count < 1:
+        raise ValueError("seed_count must be positive")
     print(f"\n[Fuzz Cycle] Running invariant exploration across {seed_count} randomized seeds...")
-    rng = random.Random(time.time_ns())
+    rng = random.Random(seed)
+
+    async def handler(payload: bytes) -> bytes:
+        return payload.upper()
 
     for _i in range(seed_count):
         seed = rng.randint(1000, 999_999)
-        cluster = SimCluster(seed=seed, peer_ids=["p1", "p2", "p3", "p4"])
+        cluster = SimCluster(seed=seed, peer_ids=["p1", "p2", "p3", "p4"], handler=handler)
         try:
             await cluster.start()
             # Submit mixed tasks
@@ -51,10 +56,13 @@ async def run_fuzz_cycle(seed_count: int = 25) -> bool:
             await cluster.run_for(10.0, step_size=0.2)
 
             # Invariants checked continuously during cluster.run_for()
-            await cluster.stop()
+            cluster.assert_all_submitted_tasks_completed()
+            cluster.assert_eventual_consistency()
         except Exception as exc:
             print(f"FAILED on seed {seed}: {exc}")
             return False
+        finally:
+            await cluster.stop()
 
     print(f"  --> All {seed_count} simulation fuzz seeds passed with zero invariant violations.")
     return True
@@ -96,6 +104,7 @@ async def main() -> None:
         "--once", action="store_true", help="Run a single improvement validation cycle"
     )
     parser.add_argument("--seeds", type=int, default=20, help="Number of seeds to fuzz per cycle")
+    parser.add_argument("--seed", type=int, default=42, help="Reproducible master seed")
     args = parser.parse_args()
 
     print("=" * 70)
@@ -106,7 +115,7 @@ async def main() -> None:
     while True:
         ts = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
         print(f"\n>>> Starting Cycle {cycle} at {ts}")
-        fuzz_ok = await run_fuzz_cycle(seed_count=args.seeds)
+        fuzz_ok = await run_fuzz_cycle(seed_count=args.seeds, seed=args.seed + cycle - 1)
         gates_ok = run_quality_gates()
 
         if not fuzz_ok or not gates_ok:

@@ -16,6 +16,7 @@ import platform
 import random
 import sys
 import time
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 # Ensure project root is on sys.path
@@ -24,6 +25,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from peerq.clock import Clock, SimClock  # noqa: E402
+from peerq.crypto import Ed25519KeyPair, PeerKeyRing  # noqa: E402
 from peerq.node import PeerNode  # noqa: E402
 from peerq.transport import InMemoryTransport, Message, SimNetwork  # noqa: E402
 
@@ -48,12 +50,18 @@ async def measure_convergence_for_topology(
     gossip_interval: float = 0.5,
     seed: int = 42,
 ) -> dict[str, float]:
+    if not 1 <= node_count <= 128 or not 1 <= task_count <= 1000:
+        raise ValueError("benchmark requires 1-128 nodes and 1-1000 tasks")
     clock = SimClock(100.0)
     rng = random.Random(seed)
     net = BenchSimNetwork(clock, rng=rng)
 
     node_ids = [f"peer-{i}" for i in range(node_count)]
     nodes: dict[str, PeerNode] = {}
+    identities = {pid: Ed25519KeyPair.generate() for pid in node_ids}
+    keyring = PeerKeyRing()
+    for pid, identity in identities.items():
+        keyring.add_peer(pid, identity.public_key)
 
     for nid in node_ids:
         transport = InMemoryTransport(nid, net)
@@ -65,55 +73,55 @@ async def measure_convergence_for_topology(
             rng=random.Random(rng.randint(0, 1_000_000)),
             peers=peers,
             gossip_interval=gossip_interval,
+            identity=identities[nid],
+            keyring=keyring,
         )
         nodes[nid] = node
 
-    # Start all nodes
-    for node in nodes.values():
-        await node.start()
+    async with AsyncExitStack() as cleanup:
+        # Start all nodes
+        for node in nodes.values():
+            cleanup.push_async_callback(node.stop)
+            await node.start()
 
-    # Distribute tasks across nodes
-    for i in range(task_count):
-        chosen_node = nodes[node_ids[i % node_count]]
-        await chosen_node.submit_task(
-            f"bench-conv-task-{i}",
-            f"task-payload-{i}".encode(),
-        )
+        # Distribute tasks across nodes
+        for i in range(task_count):
+            chosen_node = nodes[node_ids[i % node_count]]
+            await chosen_node.submit_task(
+                f"bench-conv-task-{i}",
+                f"task-payload-{i}".encode(),
+            )
 
-    # Measure rounds and clock time until 100% convergence
-    t_start = clock.now()
-    wall_start = time.perf_counter()
-    rounds = 0
-    max_rounds = 200
+        # Measure rounds and clock time until 100% convergence
+        t_start = clock.now()
+        wall_start = time.perf_counter()
+        rounds = 0
+        max_rounds = 200
 
-    def is_converged() -> bool:
-        first_tasks = nodes[node_ids[0]].all_tasks()
-        if len(first_tasks) != task_count:
-            return False
-        # Check all nodes have exactly the same tasks in same states
-        for nid in node_ids[1:]:
-            peer_tasks = nodes[nid].all_tasks()
-            if len(peer_tasks) != task_count:
+        def is_converged() -> bool:
+            first_tasks = nodes[node_ids[0]].all_tasks()
+            if len(first_tasks) != task_count:
                 return False
-            for tid, t_record in first_tasks.items():
-                if tid not in peer_tasks:
+            # Check all nodes have exactly the same tasks in same states
+            for nid in node_ids[1:]:
+                peer_tasks = nodes[nid].all_tasks()
+                if len(peer_tasks) != task_count:
                     return False
-                if peer_tasks[tid].state != t_record.state:
-                    return False
-        return True
+                for tid, t_record in first_tasks.items():
+                    if tid not in peer_tasks:
+                        return False
+                    if peer_tasks[tid] != t_record:
+                        return False
+            return True
 
-    while not is_converged() and rounds < max_rounds:
-        rounds += 1
-        clock.advance(gossip_interval)
-        await clock.sleep(0)
+        while not is_converged() and rounds < max_rounds:
+            rounds += 1
+            clock.advance(gossip_interval)
+            await clock.sleep(0)
 
-    t_converged = clock.now() - t_start
-    wall_elapsed = time.perf_counter() - wall_start
-    assert is_converged(), f"Topology with {node_count} nodes failed to converge!"
-
-    # Clean up
-    for node in nodes.values():
-        await node.stop()
+        t_converged = clock.now() - t_start
+        wall_elapsed = time.perf_counter() - wall_start
+        assert is_converged(), f"Topology with {node_count} nodes failed to converge!"
 
     return {
         "node_count": float(node_count),

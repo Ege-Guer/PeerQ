@@ -2,6 +2,12 @@
 
 *Internal engineering defense document. Addresses the 10 hardest adversarial questions about the `peerq` architecture.*
 
+> Historical design rationale. The October 11, 2026
+> [runtime audit](docs/runtime-audit-2026-10-11.md) supersedes unconditional
+> claims below about globally monotonic tokens, unique reclaimers, credit
+> backpressure, and exclusive result acceptance. Those claims require stronger
+> coordination or runtime integration than PeerQ implements.
+
 ---
 
 ### 1. Why build a leaderless mesh when Raft, Redis, or RabbitMQ already exist?

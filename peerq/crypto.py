@@ -18,6 +18,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
+from peerq.consensus import TaskState
 from peerq.security import MAX_PEER_ID_LENGTH
 
 if TYPE_CHECKING:
@@ -227,6 +228,9 @@ def verify_task_authorization(task: TaskRecord, key_ring: PeerKeyRing) -> bool:
        and fence_token.peer_id MUST match claimed_by (prevents spoofing another peer's lease).
     """
     if not verify_task_signature(task, key_ring):
+        return False
+
+    if task.state != TaskState.PENDING and task.claimed_by is None:
         return False
 
     if task.claimed_by is not None:

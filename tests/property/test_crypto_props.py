@@ -53,7 +53,7 @@ def test_crypto_sign_verify_roundtrip(
         task_id=task_id,
         state=state,
         payload=payload,
-        claimed_by=node_id if state == TaskState.CLAIMED else None,
+        claimed_by=node_id if state != TaskState.PENDING else None,
         fence_token=FenceToken(epoch=epoch, peer_id=node_id),
         lease_expiry=lease,
         vector_clock=VectorClock({node_id: 1}),

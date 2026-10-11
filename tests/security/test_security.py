@@ -10,6 +10,7 @@ import random
 import struct
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from hypothesis import given, settings
@@ -22,6 +23,7 @@ from peerq.discovery import PeerDiscovery
 from peerq.node import PeerNode
 from peerq.queue import QueueFull
 from peerq.security import (
+    PROTOCOL_VERSION,
     MessageDecodeError,
     RateLimiter,
     ReplayCache,
@@ -66,7 +68,7 @@ def _signed_message(
         "heartbeat",
         sender_id,
         {"ts": timestamp},
-        protocol_version=2,
+        protocol_version=PROTOCOL_VERSION,
     ).signed(identity, timestamp=timestamp, nonce=nonce)
 
 
@@ -178,7 +180,7 @@ async def test_unsigned_gossip_cannot_enter_a_secure_node() -> None:
             "gossip",
             "peer-b",
             {"tasks": {_task().task_id: _task().to_dict()}},
-            protocol_version=2,
+            protocol_version=PROTOCOL_VERSION,
         )
         await transport.deliver_packet("peer-b", unsigned)
         await asyncio.sleep(0)
@@ -189,7 +191,7 @@ async def test_unsigned_gossip_cannot_enter_a_secure_node() -> None:
             "gossip",
             "peer-b",
             {"tasks": {"task-1": valid_record.to_dict()}},
-            protocol_version=2,
+            protocol_version=PROTOCOL_VERSION,
         ).signed(sender, timestamp=100.0, nonce="valid")
         await transport.deliver_packet("peer-b", signed)
         await asyncio.sleep(0)
@@ -233,7 +235,7 @@ async def test_signed_discovery_requires_trust_and_freshness() -> None:
                 "node_id": "peer-b",
                 "port": 8002,
             },
-            protocol_version=2,
+            protocol_version=PROTOCOL_VERSION,
         ).signed(b, timestamp=0.0, nonce="stale")
         b1.deliver("127.0.0.1", stale.to_bytes()[4:])
         await asyncio.sleep(0)
@@ -388,7 +390,8 @@ def test_json_limits_and_bounded_caches() -> None:
     assert cache.check_and_remember("a", "1", 0.0, 10.0)
     assert cache.check_and_remember("b", "2", 0.0, 10.0)
     assert not cache.check_and_remember("a", "1", 0.0, 10.0)
-    assert cache.check_and_remember("c", "3", 0.0, 10.0)
+    assert not cache.check_and_remember("c", "3", 0.0, 10.0)
+    assert not cache.check_and_remember("a", "1", 0.0, 10.0)
     assert len(cache) == 2
     assert cache.check_and_remember("a", "1", 20.0, 10.0)
 
@@ -441,7 +444,7 @@ async def test_discovery_rejects_invalid_signed_beacons_and_untrusted_binding() 
 
     def beacon(payload: dict[str, object], *, nonce: str) -> bytes:
         return (
-            Message("discovery", "peer-b", payload, protocol_version=2)
+            Message("discovery", "peer-b", payload, protocol_version=PROTOCOL_VERSION)
             .signed(remote, timestamp=100.0, nonce=nonce)
             .to_bytes()[4:]
         )
@@ -506,21 +509,20 @@ async def test_secure_node_rejects_bad_shapes_and_credit_amounts() -> None:
     )
     await node.start()
     try:
-        for index, payload in enumerate(
-            [
-                {"tasks": []},
-                {"tasks": {"task-1": {"invalid": True}}},
-                {"amount": -1},
-                {"amount": True},
-                {"amount": 100_001},
-            ]
-        ):
+        invalid_payloads: list[dict[str, Any]] = [
+            {"tasks": []},
+            {"tasks": {"task-1": {"invalid": True}}},
+            {"amount": -1},
+            {"amount": True},
+            {"amount": 100_001},
+        ]
+        for index, payload in enumerate(invalid_payloads):
             msg_type = "credit" if "amount" in payload else "gossip"
-            message = Message(msg_type, "peer-b", payload, protocol_version=2).signed(
-                sender, timestamp=100.0, nonce=f"bad-node-{index}"
-            )
+            message = Message(
+                msg_type, "peer-b", payload, protocol_version=PROTOCOL_VERSION
+            ).signed(sender, timestamp=100.0, nonce=f"bad-node-{index}")
             await transport.deliver_packet("peer-b", message)
-        unknown_type = Message("unknown", "peer-b", {}, protocol_version=2).signed(
+        unknown_type = Message("unknown", "peer-b", {}, protocol_version=PROTOCOL_VERSION).signed(
             sender, timestamp=100.0, nonce="unknown-type"
         )
         await transport.deliver_packet("peer-b", unknown_type)
@@ -622,7 +624,10 @@ async def test_tcp_rejects_unsigned_handshake_and_cleans_up() -> None:
     try:
         reader, writer = await asyncio.open_connection("127.0.0.1", transport.port)
         unsigned = Message(
-            "hello", "unknown", {"protocol_version": 2}, protocol_version=2
+            "hello",
+            "unknown",
+            {"protocol_version": PROTOCOL_VERSION},
+            protocol_version=PROTOCOL_VERSION,
         ).to_bytes()
         writer.write(unsigned)
         await writer.drain()

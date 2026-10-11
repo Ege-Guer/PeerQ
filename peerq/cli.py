@@ -16,6 +16,7 @@ import json
 import random
 import sys
 import urllib.request
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 from peerq.clock import RealClock
@@ -97,6 +98,8 @@ async def run_node_command(
     status_token: str | None = None,
     insecure_dev_mode: bool = False,
 ) -> None:
+    if wal_path and not private_key_hex and not insecure_dev_mode:
+        raise ValueError("secure WAL recovery requires a stable --private-key-hex identity")
     if status_port is not None:
         _validate_status_binding(status_host, status_token)
     clock = RealClock()
@@ -126,86 +129,90 @@ async def run_node_command(
         keyring=keyring,
         security=security,
     )
-    await transport.start()
-    rng = random.Random()
+    async with AsyncExitStack() as cleanup:
+        cleanup.push_async_callback(transport.close)
+        await transport.start()
+        rng = random.Random()
 
-    wal = WriteAheadLog(Path(wal_path)) if wal_path else None
+        wal = WriteAheadLog(Path(wal_path)) if wal_path else None
+        if wal is not None:
+            cleanup.callback(wal.close)
 
-    async def default_handler(payload: bytes) -> bytes:
-        return payload.upper()
+        async def default_handler(payload: bytes) -> bytes:
+            return payload.upper()
 
-    node = PeerNode(
-        node_id=node_id,
-        clock=clock,
-        transport=transport,
-        rng=rng,
-        peers=list(peer_addresses.keys()),
-        handler=default_handler,
-        wal=wal,
-        lease_duration=lease_duration,
-        identity=identity,
-        keyring=keyring,
-        security=security,
-    )
-    await node.start()
-
-    discovery: PeerDiscovery | None = None
-    if enable_discovery:
-        b_transport = UdpBroadcastTransport(
-            port=discovery_port,
-            clock=clock,
-            security=security,
-        )
-        await b_transport.start()
-        discovery = PeerDiscovery(
+        node = PeerNode(
             node_id=node_id,
-            tcp_host=host,
-            tcp_port=transport.port,
-            broadcast_transport=b_transport,
             clock=clock,
-            cluster_id=cluster_id,
+            transport=transport,
+            rng=rng,
+            peers=list(peer_addresses.keys()),
+            handler=default_handler,
+            wal=wal,
+            lease_duration=lease_duration,
             identity=identity,
             keyring=keyring,
             security=security,
         )
-        discovery.bind_node(node)
-        await discovery.start()
+        cleanup.push_async_callback(node.stop)
+        await node.start()
+
+        discovery: PeerDiscovery | None = None
+        if enable_discovery:
+            b_transport = UdpBroadcastTransport(
+                port=discovery_port,
+                clock=clock,
+                security=security,
+            )
+            cleanup.push_async_callback(b_transport.close)
+            await b_transport.start()
+            discovery = PeerDiscovery(
+                node_id=node_id,
+                tcp_host=host,
+                tcp_port=transport.port,
+                broadcast_transport=b_transport,
+                clock=clock,
+                cluster_id=cluster_id,
+                identity=identity,
+                keyring=keyring,
+                security=security,
+            )
+            discovery.bind_node(node)
+            cleanup.push_async_callback(discovery.stop)
+            await discovery.start()
+            print(
+                f"[peerq] Dynamic discovery enabled on UDP {discovery_port} "
+                f"(cluster: '{cluster_id}')"
+            )
+
+        status_server: StatusServer | None = None
+        if status_port is not None:
+            status_server = StatusServer(
+                node=node,
+                host=status_host,
+                port=status_port,
+                security=security,
+                auth_token=status_token,
+            )
+            cleanup.push_async_callback(status_server.stop)
+            await status_server.start()
+            print(
+                f"[peerq] HTTP Status & Prometheus metrics listening at "
+                f"http://{status_host}:{status_server.port}"
+            )
+
+        known = list(peer_addresses.keys())
         print(
-            f"[peerq] Dynamic discovery enabled on UDP {discovery_port} (cluster: '{cluster_id}')"
+            f"[peerq] Node '{node_id}' listening on {host}:{transport.port} "
+            f"with static peers: {known}"
         )
+        print("[peerq] Press Ctrl+C to terminate.")
 
-    status_server: StatusServer | None = None
-    if status_port is not None:
-        status_server = StatusServer(
-            node=node,
-            host=status_host,
-            port=status_port,
-            security=security,
-            auth_token=status_token,
-        )
-        await status_server.start()
-        print(
-            f"[peerq] HTTP Status & Prometheus metrics listening at "
-            f"http://{status_host}:{status_server.port}"
-        )
-
-    known = list(peer_addresses.keys())
-    print(
-        f"[peerq] Node '{node_id}' listening on {host}:{transport.port} with static peers: {known}"
-    )
-    print("[peerq] Press Ctrl+C to terminate.")
-
-    try:
-        while True:
-            await clock.sleep(1.0)
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        print(f"\n[peerq] Shutting down node '{node_id}'...")
-    finally:
-        if status_server is not None:
-            await status_server.stop()
-        if discovery is not None:
-            await discovery.stop()
-        await node.stop()
+        try:
+            while True:
+                await clock.sleep(1.0)
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            print(f"\n[peerq] Shutting down node '{node_id}'...")
 
 
 async def submit_task_command(
@@ -267,7 +274,10 @@ async def submit_task_command(
         msg = msg.signed(identity, timestamp=clock.wall_now())
     try:
         await transport.send(target_id, msg)
-        print(f"[peerq] Task '{task_id}' submitted successfully to {target_host}:{target_port}")
+        print(
+            f"[peerq] Task '{task_id}' sent to {target_host}:{target_port}; "
+            "remote admission is not acknowledged. Verify /status."
+        )
     finally:
         await transport.close()
 

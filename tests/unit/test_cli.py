@@ -210,6 +210,7 @@ async def test_run_node_command_with_discovery_and_status(tmp_path: Path) -> Non
                 port=9001,
                 peers_str="",
                 wal_path=str(tmp_path / "node.wal"),
+                private_key_hex=Ed25519KeyPair.generate().to_hex(),
                 enable_discovery=True,
                 discovery_port=19876,
                 status_port=9102,

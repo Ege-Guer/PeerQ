@@ -15,7 +15,9 @@
 To achieve 100% deterministic simulation testing, three strict architectural constraints are enforced by AST test inspection (`tests/unit/test_architecture.py`):
 
 1. **Clock Isolation (`peerq.clock`)**:
-   - `Clock` protocol with `now() -> float` and `async sleep(delay: float) -> None`.
+   - `Clock` provides monotonic `now()`, Unix `wall_now()`, and asynchronous `sleep()`.
+   - Protocol-v3 wire leases use `wall_now()`. Local execution deadlines also
+     use `now()` so a local wall-clock rollback cannot extend an attempt.
    - `RealClock`: Wraps `time.monotonic()` and `asyncio.sleep()`.
    - `SimClock`: Manually stepped virtual time driving simulated event queues.
 2. **Transport Isolation (`peerq.transport`)**:
@@ -41,7 +43,8 @@ A `VectorClock` maps `peer_id -> int`. Counters are monotonically non-decreasing
 `FenceToken = (epoch: int, peer_id: str)`
 Ordered lexicographically by `(epoch, peer_id)`. When claiming or reclaiming an expired lease, the claiming peer computes:
 $$epoch_{new} = epoch_{known} + 1$$
-This produces a strictly increasing, totally ordered sequence without central sequencers.
+This produces a total order and increases each replica's observed token.
+It does not establish global real-time ordering during a partition.
 
 ### 3.3 Task Lifecycle State Machine
 ```
@@ -51,7 +54,7 @@ This produces a strictly increasing, totally ordered sequence without central se
    [CLAIMED]
        │
        ▼ (handler starts)
-   [RUNNING] ──────────┐ (lease expired & suspected)
+   [RUNNING] ──────────┐ (lease expired)
     /     \            │
    ▼       ▼           ▼
 [DONE]  [FAILED]   [CLAIMED] (reclaimed with epoch + 1)
@@ -59,10 +62,13 @@ This produces a strictly increasing, totally ordered sequence without central se
 
 ### 3.4 CRDT Join-Semilattice Merge
 When two records for the same task are merged via gossip, the winner is determined by a strict total-order key:
-$$\text{Key}(R) = (\text{terminal\_flag}, \text{fence\_token}, \text{state\_rank}, \text{updated\_by}, \text{claimed\_by}, \dots)$$
-The merged record adopts the winning state attributes and component-wise merges vector clocks:
+$$\text{Key}(R) = (\text{fence\_token}, \text{terminal\_flag}, \text{state\_rank}, \text{updated\_by}, \text{claimed\_by}, \dots)$$
+A signed winner is retained unchanged, including its signed vector clock.
+The node aggregates observed causality separately. Unsigned development
+records retain component-wise clock merging:
 $$VC_{merged} = VC_1 \sqcup VC_2 = \max(VC_1, VC_2)$$
-Hypothesis property tests prove this merge is strictly **commutative, associative, and idempotent**.
+Property tests exercise commutativity, associativity, and idempotence. Tests
+are evidence over generated cases, not a formal proof.
 
 ---
 
@@ -72,7 +78,8 @@ Based on Hayashibara et al. (2004). Tracks sliding window of heartbeat inter-arr
 $$P_{later}(t) = \frac{1}{2} \operatorname{erfc}\left(\frac{t - \mu}{\sigma \sqrt{2}}\right)$$
 $$\phi = -\log_{10}(P_{later}(t))$$
 - **Variance Floor**: $\sigma \ge \sigma_{floor}$ prevents zero division or hyper-sensitivity on low-jitter local links.
-- **Cold Start**: Returns $\phi = 0.0$ when sample count $< N_{min}$.
+- **Cold Start**: Returns $\phi = 0.0$ only within a bounded grace period
+  after the last heartbeat; continued silence becomes suspicion.
 - **Unknown Peer**: Returns $\phi = \infty$.
 
 ---
@@ -82,7 +89,11 @@ $$\phi = -\log_{10}(P_{later}(t))$$
 - `BackpressurePriorityQueue`: `heapq` priority queue with monotonic sequence numbers guaranteeing strict FIFO ordering within equal priority.
 - Two selectable backpressure policies:
   1. `REJECT_ON_FULL`: Raises `QueueFull` when capacity reached.
-  2. `CREDIT_BASED`: HTTP/2-style credit windows. Senders consume credits; receivers replenish credits upon task completion.
+  2. `BLOCK_ON_FULL`: Waits for queue capacity.
+- `CreditFlowController` is a separate primitive. Runtime gossip does not
+  acquire its credits, so those counters do not enforce network backpressure.
+- Queue and task-store bounds enforce admission. Pending replicated and
+  recovered records are retried for queue admission as slots become available.
 
 ---
 

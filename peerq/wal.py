@@ -79,6 +79,7 @@ class WriteAheadLog:
         if max_record_bytes <= 0:
             raise ValueError("max_record_bytes must be positive")
         self._file: Any | None = None
+        self._tail_checked = False
         self._open()
 
     def _open(self) -> None:
@@ -91,7 +92,31 @@ class WriteAheadLog:
                     os.fsync(f.fileno())
 
         self._file = open(self.path, "a+b")  # noqa: SIM115
-        self._verify_header()
+        try:
+            self._verify_header()
+        except Exception:
+            self.close()
+            raise
+        self._tail_checked = False
+
+    def _prepare_append(self) -> None:
+        """Remove only a verified incomplete tail before appending new frames."""
+        if self._file is None:
+            raise WalError("WAL file is closed")
+        if self._tail_checked:
+            return
+        valid_end = WAL_HEADER_LEN
+        for record in self.replay():
+            self._file.seek(record.offset)
+            header = self._file.read(FRAME_HEADER_LEN)
+            payload_len, _, _ = FRAME_HEADER_STRUCT.unpack(header)
+            valid_end = record.offset + FRAME_HEADER_LEN + payload_len
+        # replay raises on corrupt complete frames. Only a torn final frame
+        # reaches here with unread bytes; otherwise new records would be hidden
+        # behind the torn frame forever on the next restart.
+        self._file.truncate(valid_end)
+        self._file.seek(0, os.SEEK_END)
+        self._tail_checked = True
 
     def _verify_header(self) -> None:
         if self._file is None:
@@ -140,6 +165,8 @@ class WriteAheadLog:
         payload_len = len(payload_bytes)
         if payload_len > self.max_record_bytes:
             raise WalError("WAL record exceeds the configured size limit")
+
+        self._prepare_append()
 
         # Compute CRC32 over record_type (1 byte) + payload_bytes
         crc_data = bytes([record_type]) + payload_bytes

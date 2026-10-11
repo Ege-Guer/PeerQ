@@ -27,6 +27,7 @@ from peerq.crypto import Ed25519KeyPair, PeerKeyRing
 from peerq.security import (
     MAX_MESSAGE_TYPE_LENGTH,
     MAX_PEER_ID_LENGTH,
+    PROTOCOL_VERSION,
     MessageDecodeError,
     RateLimiter,
     ReplayCache,
@@ -47,7 +48,7 @@ class Message:
     timestamp: float | None = None
     nonce: str | None = None
     signature: bytes | None = None
-    protocol_version: int = 2
+    protocol_version: int = PROTOCOL_VERSION
 
     def _unsigned_document(self) -> dict[str, Any]:
         return {
@@ -80,7 +81,7 @@ class Message:
             msg_type=self.msg_type,
             sender_id=self.sender_id,
             payload=self.payload,
-            timestamp=timestamp,
+            timestamp=float(timestamp),
             nonce=chosen_nonce,
             protocol_version=self.protocol_version,
         )
@@ -130,7 +131,7 @@ class Message:
             raise MessageDecodeError("message exceeds the configured frame limit")
         try:
             parsed = json.loads(data.decode("utf-8"), parse_constant=reject_json_constants)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             raise MessageDecodeError(f"invalid message JSON: {exc}") from exc
         validate_json_tree(
             parsed,
@@ -167,7 +168,7 @@ class Message:
         if timestamp is not None and (
             not isinstance(timestamp, (int, float))
             or isinstance(timestamp, bool)
-            or not isfinite(float(timestamp))
+            or not -1e100 < timestamp < 1e100
         ):
             raise MessageDecodeError("message timestamp is invalid")
         if nonce is not None and (not isinstance(nonce, str) or not 1 <= len(nonce) <= 128):
@@ -393,7 +394,10 @@ class TcpTransport:
         )
         self._server: asyncio.Server | None = None
         self._connections: dict[str, tuple[asyncio.StreamReader, asyncio.StreamWriter]] = {}
+        self._connection_addresses: dict[str, tuple[str, int]] = {}
         self._incoming_writers: set[asyncio.StreamWriter] = set()
+        # Serialize connection admission, including in-flight handshakes.
+        self._connect_lock = asyncio.Lock()
         self._closed = False
 
     async def start(self) -> None:
@@ -437,6 +441,7 @@ class TcpTransport:
             msg.nonce,
             now,
             self.security.replay_window_seconds,
+            timestamp=msg.timestamp,
         )
 
     def _verify_local_message(self, msg: Message) -> bool:
@@ -525,10 +530,27 @@ class TcpTransport:
     async def _get_or_connect(
         self, peer_id: str
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        async with self._connect_lock:
+            return await self._connect_locked(peer_id)
+
+    async def _connect_locked(
+        self, peer_id: str
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        if self._closed:
+            raise RuntimeError(f"Transport {self.node_id} is closed")
         if peer_id in self._connections:
             reader, writer = self._connections[peer_id]
-            if not writer.is_closing():
+            if (
+                not writer.is_closing()
+                and not reader.at_eof()
+                and self._connection_addresses.get(peer_id) == self.peer_addresses.get(peer_id)
+            ):
                 return reader, writer
+            self._connections.pop(peer_id)
+            self._connection_addresses.pop(peer_id, None)
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
 
         if peer_id not in self.peer_addresses:
             raise ValueError(f"Unknown peer address for peer_id: {peer_id}")
@@ -547,22 +569,30 @@ class TcpTransport:
         if sock is not None:
             with contextlib.suppress(Exception):
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        if self.security.enabled:
-            await self._write_frame(
-                writer,
-                self._signed_message("hello", {"protocol_version": self.security.protocol_version}),
-            )
-            ack = await self._read_frame(reader)
-            if (
-                ack.msg_type != "hello_ack"
-                or ack.payload.get("protocol_version") != self.security.protocol_version
-                or not self._verify_message(ack, expected_sender=peer_id)
-            ):
-                writer.close()
-                with contextlib.suppress(Exception):
-                    await writer.wait_closed()
-                raise PermissionError(f"Peer {peer_id} failed authenticated handshake")
+        try:
+            if self.security.enabled:
+                await self._write_frame(
+                    writer,
+                    self._signed_message(
+                        "hello", {"protocol_version": self.security.protocol_version}
+                    ),
+                )
+                ack = await self._read_frame(reader)
+                if (
+                    ack.msg_type != "hello_ack"
+                    or ack.payload.get("protocol_version") != self.security.protocol_version
+                    or not self._verify_message(ack, expected_sender=peer_id)
+                ):
+                    raise PermissionError(f"Peer {peer_id} failed authenticated handshake")
+            if self._closed:
+                raise RuntimeError(f"Transport {self.node_id} is closed")
+        except BaseException:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+            raise
         self._connections[peer_id] = (reader, writer)
+        self._connection_addresses[peer_id] = (host, port)
         return reader, writer
 
     async def send(self, peer_id: str, msg: Message) -> None:
@@ -573,8 +603,10 @@ class TcpTransport:
         _, writer = await self._get_or_connect(peer_id)
         try:
             await self._write_frame(writer, msg)
-        except Exception:
-            self._connections.pop(peer_id, None)
+        except BaseException:
+            if self._connections.get(peer_id, (None, None))[1] is writer:
+                self._connections.pop(peer_id, None)
+                self._connection_addresses.pop(peer_id, None)
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
@@ -588,11 +620,12 @@ class TcpTransport:
     async def close(self) -> None:
         self._closed = True
 
-        for _, writer in self._connections.values():
+        for _, writer in list(self._connections.values()):
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
         self._connections.clear()
+        self._connection_addresses.clear()
 
         for writer in list(self._incoming_writers):
             writer.close()
@@ -784,6 +817,7 @@ class HttpServer:
         if auth_token is not None and len(auth_token) < 32:
             raise ValueError("HTTP bearer token must contain at least 32 characters")
         self._server: asyncio.Server | None = None
+        self._clients: set[asyncio.StreamWriter] = set()
         self._closed = False
 
     @staticmethod
@@ -811,6 +845,12 @@ class HttpServer:
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        if self._closed or len(self._clients) >= self.security.max_connections:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+            return
+        self._clients.add(writer)
         status = 400
         ctype = "text/plain; charset=utf-8"
         body = b"Bad Request\n"
@@ -887,6 +927,7 @@ class HttpServer:
             with contextlib.suppress(Exception):
                 await self._write_response(writer, 500, ctype, b"Internal Server Error\n")
         finally:
+            self._clients.discard(writer)
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
@@ -927,3 +968,8 @@ class HttpServer:
             self._server.close()
             with contextlib.suppress(Exception):
                 await self._server.wait_closed()
+        for writer in list(self._clients):
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+        self._clients.clear()

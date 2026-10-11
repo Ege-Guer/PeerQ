@@ -6,8 +6,8 @@ Key implementation details:
 - Computes mean (μ) and standard deviation (σ) to fit a normal distribution.
 - Suspicion metric: φ = -log10(P(t_later >= t_now - t_last)).
 - Real-world gotchas handled explicitly:
-  1. Cold start: Before window reaches min_samples, returns φ = 0.0 to prevent
-     premature false accusations before an arrival baseline is established.
+  1. Cold start: Before window reaches min_samples, returns φ = 0.0 only
+     within cold_start_timeout since the last arrival; silence then means suspicion.
   2. Variance floor (variance_floor): Prevents division by zero and extreme
      hyper-sensitivity on zero-jitter or localhost links where σ ≈ 0.
   3. Unknown / never-heard-from peers: Returns float('inf') indicating complete absence.
@@ -38,11 +38,15 @@ class PhiAccrualDetector:
         window_size: int = 1000,
         min_samples: int = 5,
         variance_floor: float = 0.0001,
+        cold_start_timeout: float = 10.0,
     ) -> None:
         self.clock = clock
         self.window_size = window_size
         self.min_samples = min_samples
         self.variance_floor = variance_floor
+        if not math.isfinite(cold_start_timeout) or cold_start_timeout <= 0:
+            raise ValueError("cold_start_timeout must be finite and positive")
+        self.cold_start_timeout = cold_start_timeout
 
         # Per-peer heartbeat history:
         # peer_id -> deque of inter-arrival intervals
@@ -75,7 +79,7 @@ class PhiAccrualDetector:
         Calculate current suspicion level φ for peer_id.
         Returns:
             float('inf') if peer was never heard from.
-            0.0 if in cold start (fewer than min_samples intervals recorded).
+            0.0 during the cold-start grace period; infinity after its timeout.
             Continuous φ value >= 0.0 otherwise.
         """
         if peer_id not in self._last_heartbeat:
@@ -84,7 +88,9 @@ class PhiAccrualDetector:
 
         intervals = self._intervals.get(peer_id)
         if intervals is None or len(intervals) < self.min_samples:
-            # Gotcha 1: Cold start before baseline inter-arrival window fills
+            now = timestamp if timestamp is not None else self.clock.now()
+            if now - self._last_heartbeat[peer_id] >= self.cold_start_timeout:
+                return float("inf")
             return 0.0
 
         now = timestamp if timestamp is not None else self.clock.now()

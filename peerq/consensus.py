@@ -13,7 +13,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import Enum
-from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 from peerq.security import (
@@ -253,7 +252,7 @@ class TaskRecord:
         if (
             not isinstance(lease_expiry, (int, float))
             or isinstance(lease_expiry, bool)
-            or not isfinite(float(lease_expiry))
+            or not -1e100 < lease_expiry < 1e100
         ):
             raise ValueError("lease_expiry is invalid")
         sig_hex = data.get("signature")
@@ -282,8 +281,8 @@ class TaskRecord:
 def _record_lattice_key(
     r: TaskRecord,
 ) -> tuple[
-    int,
     FenceToken,
+    int,
     int,
     str,
     tuple[int, str],
@@ -298,8 +297,8 @@ def _record_lattice_key(
     Strict total ordering key for TaskRecords.
 
     Order precedence:
-    1. Terminal precedence (DONE/FAILED cannot be demoted back to PENDING/CLAIMED/RUNNING)
-    2. Higher FenceToken strictly dominates lower FenceToken
+    1. Higher FenceToken strictly dominates lower FenceToken, including stale results.
+    2. Terminal precedence within the same fencing token.
     3. State lattice rank (PENDING < CLAIMED < RUNNING < FAILED < DONE)
     4. Deterministic tiebreakers covering all non-clock attributes so distinct
        records produce distinct keys without collision.
@@ -312,8 +311,8 @@ def _record_lattice_key(
     signer_tuple = (0, "") if r.signer_id is None else (1, r.signer_id)
 
     return (
-        terminal_flag,
         r.fence_token,
+        terminal_flag,
         r.state.lattice_rank,
         r.updated_by,
         claimed_tuple,
@@ -363,6 +362,12 @@ def merge_records(
     k2 = _record_lattice_key(r2)
 
     winner = r1 if k1 >= k2 else r2
+
+    # The clock is part of the signed document. Merging it into the winner
+    # would invalidate that signature and prevent relay or durable recovery.
+    # Secure nodes aggregate causality separately in their node-level clock.
+    if winner.signature is not None:
+        return winner
 
     # Vector clocks always merge via component-wise upper bound
     merged_vc = r1.vector_clock.merge(r2.vector_clock)

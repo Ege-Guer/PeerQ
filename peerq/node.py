@@ -20,6 +20,7 @@ import json
 import os
 import random
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from math import isfinite
 from typing import Any
 
@@ -41,9 +42,12 @@ from peerq.failure import PhiAccrualDetector
 from peerq.metrics import MetricsCollector
 from peerq.queue import BackpressurePriorityQueue, CreditFlowController, QueueFull
 from peerq.security import (
+    MAX_ERROR_LENGTH,
     MAX_PEER_ID_LENGTH,
     MAX_TASK_ID_LENGTH,
     MAX_TASK_PAYLOAD,
+    MAX_TASK_RESULT,
+    MessageDecodeError,
     ReplayCache,
     SecurityConfig,
 )
@@ -125,9 +129,17 @@ class PeerNode:
         elif existing_key.to_bytes() != self.identity.public_key.to_bytes():
             raise ValueError("keyring identity does not match the node identity")
         self.security = security or SecurityConfig()
-        self.max_tasks = max_tasks
+        for name in ("lease_duration", "heartbeat_interval", "gossip_interval", "reclaim_interval"):
+            value = getattr(self, name)
+            if not isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        if self.lease_duration > self.security.max_lease_duration_seconds:
+            raise ValueError("lease_duration exceeds the configured limit")
+        self.max_tasks = min(max_tasks, self.security.max_tasks)
         if max_tasks <= 0:
             raise ValueError("max_tasks must be positive")
+        if len(self.peers) > self.security.max_peers:
+            raise ValueError("peer count exceeds the configured limit")
         self._message_replay = ReplayCache(self.security.replay_cache_size)
 
         # Local state
@@ -136,10 +148,13 @@ class PeerNode:
             maxsize=max_queue_size
         )
         self._queued_task_ids: set[str] = set()
+        self._gossip_cursors: dict[str, int] = {}
         self._vector_clock = VectorClock({self.node_id: 0})
 
         # Subsystems
-        self.failure_detector = PhiAccrualDetector(clock=self.clock)
+        self.failure_detector = PhiAccrualDetector(
+            clock=self.clock, cold_start_timeout=max(10.0, 5 * heartbeat_interval)
+        )
         self.metrics = MetricsCollector()
         self.flow_controller = CreditFlowController(initial_credits=initial_credits)
         for p in self.peers:
@@ -184,6 +199,7 @@ class PeerNode:
             msg.nonce,
             now,
             self.security.replay_window_seconds,
+            timestamp=msg.timestamp,
         )
 
     def get_task(self, task_id: str) -> TaskRecord | None:
@@ -207,6 +223,7 @@ class PeerNode:
                     continue
                 if self.security.enabled and not verify_task_authorization(task, self.keyring):
                     continue
+                self._vector_clock = self._vector_clock.merge(task.vector_clock)
                 if task.task_id not in self._tasks and len(self._tasks) >= self.max_tasks:
                     continue
                 if task.task_id not in self._tasks:
@@ -236,10 +253,13 @@ class PeerNode:
                         snap_task = TaskRecord.from_dict(tdict)
                     except (TypeError, ValueError):
                         continue
+                    if snap_task.task_id != tid:
+                        continue
                     if self.security.enabled and not verify_task_authorization(
                         snap_task, self.keyring
                     ):
                         continue
+                    self._vector_clock = self._vector_clock.merge(snap_task.vector_clock)
                     if tid not in self._tasks:
                         self._tasks[tid] = snap_task
                     else:
@@ -269,41 +289,51 @@ class PeerNode:
             raise ValueError("task_id must be a non-empty bounded string")
         if not isinstance(payload, bytes) or len(payload) > MAX_TASK_PAYLOAD:
             raise ValueError("task payload exceeds the configured limit")
+        existing = self._tasks.get(task_id)
+        if existing is not None:
+            if existing.payload != payload:
+                raise ValueError("task ID already exists with a different payload")
+            return
+        if self._queue.full():
+            self.metrics.increment("rejected")
+            raise QueueFull("local task queue is full")
         if task_id not in self._tasks and len(self._tasks) >= self.max_tasks:
             self.metrics.increment("rejected")
             raise QueueFull("task store is full")
-        self._vector_clock = self._vector_clock.increment(self.node_id)
+        next_clock = self._vector_clock.increment(self.node_id)
         record = self._seal_record(
             TaskRecord(
                 task_id=task_id,
                 state=TaskState.PENDING,
                 payload=payload,
                 fence_token=FenceToken(epoch=0, peer_id=""),
-                vector_clock=self._vector_clock,
+                vector_clock=next_clock,
                 updated_by=self.node_id,
             )
         )
-        self._tasks[task_id] = record
-        self.metrics.increment("enqueued")
+        # Accepted local work must fit the configured wire protocol, not just
+        # the payload bound (hex encoding and envelope fields also take space).
+        self._signed_message("gossip", {"tasks": {task_id: record.to_dict()}}).to_bytes(
+            max_size=self.security.max_frame_size
+        )
         if self.wal is not None:
             self.wal.append_task(record)
-            self.wal.append_clock(self._vector_clock)
-
-        try:
-            await self._queue.put(task_id, priority=priority)
-            self._queued_task_ids.add(task_id)
-        except QueueFull:
-            self.metrics.increment("rejected")
-            raise
+        # No suspension between the capacity check, durable admission, and
+        # queue insertion; another coroutine cannot consume this slot.
+        self._queue.put_nowait(task_id, priority=priority)
+        self._queued_task_ids.add(task_id)
+        self._vector_clock = next_clock
+        self._tasks[task_id] = record
+        self.metrics.increment("enqueued")
 
     async def start(self) -> None:
         """Start node background loops."""
         if self._running:
             return
-        self._running = True
-
         if self.wal is not None:
             self._recover_from_wal()
+
+        self._running = True
 
         self._bg_tasks = [
             asyncio.create_task(self._recv_loop()),
@@ -362,9 +392,8 @@ class PeerNode:
                     if remote_rec.task_id != task_id:
                         self.metrics.increment("rejected")
                         continue
-                    if self.security.enabled and (
-                        remote_rec.signer_id != sender
-                        or not verify_task_authorization(remote_rec, self.keyring)
+                    if self.security.enabled and not verify_task_authorization(
+                        remote_rec, self.keyring
                     ):
                         self.metrics.increment("rejected")
                         continue
@@ -432,11 +461,39 @@ class PeerNode:
                 continue
 
             partner = self.rng.choice(self.peers)
-            task_items = sorted(self._tasks.items())[: self.security.max_gossip_tasks]
-            payload = {"tasks": {tid: rec.to_dict() for tid, rec in task_items}}
-            msg = self._signed_message("gossip", payload)
+            msg = self._gossip_batch(partner)
+            if msg is None:
+                continue
             with contextlib.suppress(Exception):
                 await self.transport.send(partner, msg)
+
+    def _gossip_batch(self, partner: str) -> Message | None:
+        """Rotate through all records, bounded by both count and wire size."""
+        items = sorted(self._tasks.items())
+        if not items:
+            return None
+        cursor = self._gossip_cursors.get(partner, 0) % len(items)
+        batch: dict[str, Any] = {}
+        envelope = self._signed_message("gossip", {"tasks": {}})
+        for offset in range(len(items)):
+            index = (cursor + offset) % len(items)
+            tid, record = items[index]
+            candidate = {**batch, tid: record.to_dict()}
+            try:
+                replace(envelope, payload={"tasks": candidate}).to_bytes(
+                    max_size=self.security.max_frame_size
+                )
+            except MessageDecodeError:
+                if batch:
+                    break
+                self.metrics.increment("rejected")
+                self._gossip_cursors[partner] = (index + 1) % len(items)
+                continue
+            batch = candidate
+            self._gossip_cursors[partner] = (index + 1) % len(items)
+            if len(batch) >= self.security.max_gossip_tasks:
+                break
+        return self._signed_message("gossip", {"tasks": batch}) if batch else None
 
     async def _broadcast_task_update(self, task_id: str, record: TaskRecord) -> None:
         """Immediately broadcast a task state change to all peers."""
@@ -463,13 +520,11 @@ class PeerNode:
             if record is None or record.state.is_terminal:
                 continue
 
-            now = self.clock.now()
-            holder = record.claimed_by or ""
+            now = self.clock.wall_now()
             is_active_claim = (
                 record.state in (TaskState.CLAIMED, TaskState.RUNNING)
                 and record.claimed_by != self.node_id
                 and record.lease_expiry > now
-                and not self.failure_detector.is_suspected(holder)
             )
             if is_active_claim:
                 continue
@@ -492,7 +547,8 @@ class PeerNode:
                 or task_lease_duration > self.security.max_lease_duration_seconds
             ):
                 task_lease_duration = self.lease_duration
-            lease_exp = self.clock.now() + task_lease_duration
+            lease_exp = self.clock.wall_now() + task_lease_duration
+            local_deadline = self.clock.now() + task_lease_duration
 
             claimed_record = self._seal_record(
                 TaskRecord(
@@ -512,6 +568,19 @@ class PeerNode:
             # Broadcast claim
             await self._broadcast_task_update(task_id, claimed_record)
 
+            # Network I/O yields to gossip and reclaim. Do not overwrite a
+            # newer claim, or begin work after the claim's deadline elapsed.
+            current = self._tasks.get(task_id)
+            if (
+                current is None
+                or current.fence_token != new_token
+                or current.state.is_terminal
+                or self.clock.now() >= local_deadline
+                or self.clock.wall_now() >= lease_exp
+            ):
+                self.metrics.increment("rejected")
+                continue
+
             # Transition to RUNNING
             running_record = self._seal_record(
                 TaskRecord(
@@ -530,11 +599,21 @@ class PeerNode:
             # Execute handler
             try:
                 result = await self.handler(record.payload)
+                if not isinstance(result, bytes) or len(result) > MAX_TASK_RESULT:
+                    raise ValueError("handler result must be bytes within the configured limit")
+                # Two individually valid 64 KiB blobs exceed a 256 KiB frame
+                # once hex encoded. Fail the attempt instead of losing its result.
+                result_probe = self._seal_record(
+                    replace(running_record, state=TaskState.DONE, result=result)
+                )
+                self._signed_message(
+                    "gossip", {"tasks": {task_id: result_probe.to_dict()}}
+                ).to_bytes(max_size=self.security.max_frame_size)
                 error = None
                 new_state = TaskState.DONE
             except Exception as exc:
                 result = None
-                error = str(exc)
+                error = str(exc)[:MAX_ERROR_LENGTH]
                 new_state = TaskState.FAILED
 
             # Crucial fencing token & lease expiry verification:
@@ -542,7 +621,7 @@ class PeerNode:
             # we must NOT commit a stale result!
             current_time = self.clock.now()
             current = self._tasks.get(task_id)
-            if current_time > lease_exp:
+            if current_time >= local_deadline or self.clock.wall_now() >= lease_exp:
                 # Lease expired during execution: do not commit!
                 self.metrics.increment("rejected")
                 continue
@@ -586,7 +665,7 @@ class PeerNode:
         """Periodic audit of task leases with rendezvous reclaimer election."""
         while self._running:
             await self.clock.sleep(self.reclaim_interval)
-            now = self.clock.now()
+            now = self.clock.wall_now()
 
             # Determine currently live peers according to failure detector
             live_peers = [self.node_id] + [
@@ -594,17 +673,19 @@ class PeerNode:
             ]
 
             for task_id, record in list(self._tasks.items()):
-                if (
-                    record.state in (TaskState.CLAIMED, TaskState.RUNNING)
-                    and record.claimed_by != self.node_id
-                ):
+                # Pending records may outnumber queue slots after WAL recovery
+                # or gossip. Refill them as the worker creates capacity.
+                if record.state == TaskState.PENDING and task_id not in self._queued_task_ids:
+                    with contextlib.suppress(QueueFull):
+                        self._queue.put_nowait(task_id, priority=0)
+                        self._queued_task_ids.add(task_id)
+                if record.state in (TaskState.CLAIMED, TaskState.RUNNING):
                     lease_expired = record.lease_expiry <= now
                     holder = record.claimed_by or ""
-                    holder_suspected = self.failure_detector.is_suspected(holder)
-
-                    if lease_expired and holder_suspected:
+                    if lease_expired:
                         # Elect deterministic reclaimer among live peers
-                        elected = _rendezvous_reclaimer(task_id, live_peers)
+                        candidates = [p for p in live_peers if p != holder]
+                        elected = _rendezvous_reclaimer(task_id, candidates or [self.node_id])
                         if elected == self.node_id:
                             self.metrics.increment("reclaimed")
                             if self.handler is not None:

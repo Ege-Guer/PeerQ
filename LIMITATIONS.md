@@ -11,16 +11,20 @@ In accordance with our non-negotiable honesty rules, this document explicitly re
 
 
 ## 2. Strictly At-Least-Once Delivery
-- `peerq` guarantees at-least-once execution. It does **NOT** provide exactly-once execution.
+- At-least-once execution requires a surviving or recoverable copy, an
+  available worker, sufficient capacity, and eventual communication. Local
+  submission is not a durable replicated quorum acknowledgment.
 - If a peer's execution exceeds its lease duration or is falsely suspected by a partitioned network, another peer will reclaim and execute the task.
-- While the fencing token guarantees that only one peer's result will be accepted by the mesh, any external side effects (database writes, HTTP requests, emails) performed inside the user handler will have executed multiple times. All handlers **must** be idempotent.
+- Partitioned peers can accept competing results locally. Fencing orders
+  observed records and yields one winner after convergence; it does not
+  prevent concurrent external effects. All handlers **must** be idempotent.
 
 ## 3. Cooperative Cluster Scale (N <= 50)
 - `peerq` uses full-mesh heartbeat monitoring and randomized gossip. Every peer maintains a failure detector history for all other known peers.
 - This design operates efficiently for small-to-medium clusters (3 to 50 nodes). It is **not** designed for thousands of nodes. Scaling to massive node counts would require hierarchical gossip overlays (e.g. SWIM / Plumtree).
 
 ## 4. Authenticated Runtime with Explicit Trust Bootstrap
-- Normal protocol-v2 runtime traffic is authenticated with Ed25519. Unknown,
+- Normal protocol-v3 runtime traffic is authenticated with Ed25519. Unknown,
   unsigned, stale, replayed, or tampered messages are rejected before state
   merge.
 - This does not make the system fully Byzantine-safe: trust is anchored in the
@@ -31,9 +35,24 @@ In accordance with our non-negotiable honesty rules, this document explicitly re
   secure deployment mode.
 
 ## 5. Task Payload Limits
-- Designed for task descriptors, job arguments, and references (typically < 64 KB, hard upper limit ~1 MB).
+- Payloads and results each have a hard 64 KiB bound. Their encoded records
+  must also fit the configured frame and WAL bounds.
 - Large binary artifacts, video streams, or large datasets should be stored in object storage (S3/GCS/MinIO) with only the reference URI passed in the task payload.
 
 ## 6. Handler Execution vs. Lease Expiry
-- If a task handler takes longer than `lease_duration` without an explicit lease extension, its lease will expire.
+- There is no runtime lease-renewal API or automatic handler cancellation.
+  If a task handler takes longer than `lease_duration`, its lease expires.
 - When the lease expires, the task becomes reclaimable by other peers. When the original worker finally finishes, its result will be rejected by its own lease expiry check. Tasks must be sized to complete well within the configured lease window.
+
+## 7. Clocks, retention, and operational supervision
+
+Protocol-v3 leases require synchronized wall clocks. Local monotonic deadlines
+prevent one class of late commit but do not eliminate inter-host clock skew.
+Replay-cache saturation rejects new messages until entries expire rather than
+evicting still-valid nonces. Sustained overload can therefore reduce liveness.
+
+Completed records are not automatically garbage-collected. The task store
+eventually fills; plan retention before long-running deployment. Credit
+counters are not connected to gossip admission. A permanently blocked handler
+can occupy its local worker indefinitely. Background-loop supervision and
+storage-failure recovery still need operational hardening.
