@@ -129,7 +129,7 @@ Key architectural decisions and trade-offs are documented under [`docs/adr/`](do
 - [ADR 0003: Leaderless Gossip Mesh vs. Raft-Replicated Broker](docs/adr/0003-leaderless-gossip-vs-raft-broker.md)
 - [ADR 0004: Adaptive φ-Accrual vs. Fixed-Timeout Failure Detection](docs/adr/0004-phi-accrual-vs-fixed-timeout.md)
 - [ADR 0005: Write-Ahead Log (WAL) and Crash-Recovery State Replay](docs/adr/0005-write-ahead-log-and-crash-recovery.md)
-- [ADR 0006: Ed25519 Digital Signatures and Byzantine Fault Resistance](docs/adr/0006-ed25519-signatures-and-byzantine-fault-tolerance.md)
+- [ADR 0006: Ed25519 Signatures for Peer Authentication and Tamper Detection](docs/adr/0006-ed25519-signatures-and-byzantine-fault-tolerance.md)
 - [ADR 0007: Zero-Configuration Local Peer Discovery via UDP Multicast and Broadcast](docs/adr/0007-zero-configuration-peer-discovery.md)
 
 ---
