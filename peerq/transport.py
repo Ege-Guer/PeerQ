@@ -966,10 +966,12 @@ class HttpServer:
         self._closed = True
         if self._server is not None:
             self._server.close()
-            with contextlib.suppress(Exception):
-                await self._server.wait_closed()
+        # Python 3.12+ waits for open connections in Server.wait_closed(), so close them first.
         for writer in list(self._clients):
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
         self._clients.clear()
+        if self._server is not None:
+            with contextlib.suppress(Exception):
+                await self._server.wait_closed()

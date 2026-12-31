@@ -1,6 +1,7 @@
 """Cross-module regressions found in the October 2026 runtime audit."""
 
 import asyncio
+import contextlib
 import json
 import random
 from dataclasses import replace
@@ -395,11 +396,16 @@ async def test_http_stop_closes_partial_requests() -> None:
     try:
         writer.write(b"GET / HTTP/1.1\r\n")
         await writer.drain()
-        await server.stop()
-        assert await asyncio.wait_for(reader.read(), 0.5) == b""
+        await asyncio.sleep(0.05)
+        assert server._clients
+        await asyncio.wait_for(server.stop(), 2)
+        # Linux may report the close as a reset when request bytes were still unread.
+        with contextlib.suppress(ConnectionResetError):
+            assert await asyncio.wait_for(reader.read(), 0.5) == b""
     finally:
         writer.close()
-        await writer.wait_closed()
+        with contextlib.suppress(ConnectionResetError):
+            await writer.wait_closed()
         await server.stop()
 
 
